@@ -1,3 +1,10 @@
+> **Fork notice (`justadev-afk/zapfast`):** This fork tracks [crmne/zapfast](https://github.com/crmne/zapfast) and adds an **opt-in local-only REST API (`127.0.0.1`) with OpenAPI 3.0.3 & Swagger UI** so you can automate or connect AI agents to your running ZapFast instance, plus a reusable agent skill in [`skills/zapfast/SKILL.md`](skills/zapfast/SKILL.md).
+>
+> - **Disabled by default & authenticated:** Turn it on in **Settings → Local API → Enable local REST API** (binds strictly to `127.0.0.1`, default port `17845`). ZapFast automatically generates a random 256-bit **Bearer API key** required on every `/api/v1/*` request (with **Copy** and **Regenerate** buttons in Settings), respects App Lock (`423 Locked`), and never exposes locked chats.
+> - **Swagger UI & OpenAPI:** `http://127.0.0.1:17845/docs` (`/swagger` redirects to `/docs`, schema at `/openapi.json`).
+> - **Capabilities:** List accounts/chats/contacts, read/search/poll messages, stream real-time events via SSE (`/api/v1/events`), send text/replies/local files, react, and mark chats read/unread.
+> - **Reusable Agent Skill:** Copy or symlink [`skills/zapfast`](skills/zapfast/SKILL.md) into `~/.agents/skills/zapfast` (or `~/.claude/skills/`, `~/.codex/skills/`, `~/.gemini/config/skills/`). On first use, the skill asks for your API key, stores it in `~/.config/zapfast-skill/.env` (`chmod 600`), and verifies it against `GET /api/v1/status` until authentication succeeds.
+
 <p align="center">
   <img src="docs/assets/images/logo.svg" alt="ZapFast logo" width="88" height="88">
 </p>

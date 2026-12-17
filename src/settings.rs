@@ -579,8 +579,8 @@ pub struct LocalApiSettings {
     pub enabled: bool,
     /// Loopback TCP port (`127.0.0.1:<port>`).
     pub port: u16,
-    /// Optional Bearer token. When non-empty, `/api/v1/*` routes require
-    /// `Authorization: Bearer <token>` (or `?token=<token>` on SSE).
+    /// Required Bearer API key for `/api/v1/*` routes (`Authorization: Bearer <token>`
+    /// or `?token=<token>` on SSE). Auto-generated when enabled if empty.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub token: String,
 }

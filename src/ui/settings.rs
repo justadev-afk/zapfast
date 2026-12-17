@@ -954,7 +954,7 @@ fn sections(app: &App) -> Vec<Section> {
     let mut local_api = Section::new(Text::from("Local API"));
     local_api.toggle(
         "Enable local REST API",
-        "Starts a localhost-only (127.0.0.1) REST API with Swagger UI to list chats, read messages, and send messages. Off by default.",
+        "Starts a localhost-only (127.0.0.1) REST API with Swagger UI protected by an auto-generated Bearer API key. Off by default.",
         |s| &mut s.local_api.enabled,
     );
     local_api.row(
@@ -989,28 +989,29 @@ fn sections(app: &App) -> Vec<Section> {
             }
         },
     );
-    let has_token = !app.settings.local_api.token.is_empty();
+    let current_token = app.settings.local_api.token.clone();
     local_api.row(
-        "Bearer token",
-        "Optional. When set, /api/v1/* routes require Authorization: Bearer <token>.",
+        "API key (Bearer)",
+        "Required on all /api/v1/* endpoints as Authorization: Bearer <key>. Auto-generated when enabled.",
         move |ui, app| {
-            if has_token && theme::soft_button(ui, &palette, None, "Clear", false).clicked() {
-                app.settings.local_api.token.clear();
-                app.actions.push(Action::SettingsChanged);
+            if !current_token.is_empty()
+                && theme::soft_button(ui, &palette, None, "Copy", false).clicked()
+            {
+                ui.ctx().copy_text(current_token.clone());
+                app.toast("Copied API key");
             }
-            if theme::soft_button(ui, &palette, None, "Generate", false).clicked() {
+            if theme::soft_button(ui, &palette, None, "Regenerate", false).clicked() {
                 app.settings.local_api.token = crate::local_api::generate_token();
                 app.actions.push(Action::SettingsChanged);
             }
-            let response = ui.add(
-                egui::TextEdit::singleline(&mut app.settings.local_api.token)
+            let mut preview = app.settings.local_api.token.clone();
+            ui.add(
+                egui::TextEdit::singleline(&mut preview)
                     .font(theme::regular(13.0))
                     .text_color(palette.text)
-                    .desired_width(180.0),
+                    .desired_width(180.0)
+                    .interactive(false),
             );
-            if response.changed() {
-                app.actions.push(Action::SettingsChanged);
-            }
         },
     );
     if app.settings.local_api.enabled {

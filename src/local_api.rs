@@ -698,13 +698,13 @@ impl Drop for LocalApiServer {
     }
 }
 
-/// Generates a random 32-character hex bearer token using `getrandom`.
+/// Generates a random 64-character hex bearer token (256-bit) using `getrandom`.
 pub fn generate_token() -> String {
-    let mut bytes = [0u8; 16];
+    let mut bytes = [0u8; 32];
     if getrandom::fill(&mut bytes).is_ok() {
         crate::settings::hex(&bytes)
     } else {
-        format!("{:016x}", crate::util::now())
+        format!("{:032x}{:032x}", crate::util::now(), std::process::id())
     }
 }
 
@@ -801,8 +801,9 @@ impl ServerState {
         headers: &HashMap<String, String>,
         query: &HashMap<String, String>,
     ) -> bool {
+        // Fail closed: an API key is always required for /api/v1/*.
         if self.token.is_empty() {
-            return true;
+            return false;
         }
         if let Some(auth) = headers.get("authorization")
             && let Some(bearer) = auth
@@ -1021,7 +1022,7 @@ async fn route(req: HttpRequest, state: &ServerState) -> ApiResponse {
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/health") => return state.ask(|reply| ApiCommand::Health { reply }).await,
         ("GET", "/openapi.json") => {
-            return ApiResponse::json(200, &openapi_spec(state.port, !state.token.is_empty()));
+            return ApiResponse::json(200, &openapi_spec(state.port));
         }
         ("GET", "/docs" | "/docs/") => return ApiResponse::html(200, swagger_ui_html()),
         ("GET", "/swagger" | "/swagger/" | "/") => return ApiResponse::redirect("/docs"),
@@ -1431,23 +1432,24 @@ pub fn swagger_ui_html() -> String {
 }
 
 /// Complete OpenAPI 3.0.3 document served at `/openapi.json`.
-pub fn openapi_spec(port: u16, has_token: bool) -> serde_json::Value {
-    let mut spec = serde_json::json!({
+pub fn openapi_spec(port: u16) -> serde_json::Value {
+    serde_json::json!({
         "openapi": "3.0.3",
         "info": {
             "title": "ZapFast Local REST API",
             "version": env!("CARGO_PKG_VERSION"),
-            "description": "Opt-in localhost-only REST API to list chats, read/search/stream messages, and send messages through a running ZapFast instance."
+            "description": "Opt-in localhost-only REST API to list chats, read/search/stream messages, and send messages through a running ZapFast instance. All /api/v1/* endpoints require Authorization: Bearer <api_key>."
         },
         "servers": [
             { "url": format!("http://127.0.0.1:{port}"), "description": "Local ZapFast instance" }
         ],
+        "security": [{ "bearerAuth": [] }],
         "components": {
             "securitySchemes": {
                 "bearerAuth": {
                     "type": "http",
                     "scheme": "bearer",
-                    "description": "Optional token configured in ZapFast Settings -> Local API."
+                    "description": "Auto-generated API key from ZapFast Settings -> Local API."
                 }
             },
             "schemas": {
@@ -1563,7 +1565,8 @@ pub fn openapi_spec(port: u16, has_token: bool) -> serde_json::Value {
             "/health": {
                 "get": {
                     "tags": ["System"],
-                    "summary": "Health check",
+                    "summary": "Health check (no auth required)",
+                    "security": [],
                     "responses": { "200": { "description": "Server is reachable" } }
                 }
             },
@@ -1765,11 +1768,7 @@ pub fn openapi_spec(port: u16, has_token: bool) -> serde_json::Value {
                 }
             }
         }
-    });
-    if has_token {
-        spec["security"] = serde_json::json!([{ "bearerAuth": [] }]);
-    }
-    spec
+    })
 }
 
 #[cfg(test)]
@@ -1850,6 +1849,26 @@ mod tests {
         assert!(ok.starts_with("HTTP/1.1 200 OK"));
         assert!(ok.contains(r#"{"accounts":[]}"#));
 
+        server.stop();
+    }
+
+    #[test]
+    fn empty_token_fails_closed_and_generated_token_is_256_bit() {
+        let token = generate_token();
+        assert_eq!(token.len(), 64);
+        assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
+
+        let mut server = LocalApiServer::start(
+            LocalApiSettings {
+                enabled: true,
+                port: 0,
+                token: String::new(),
+            },
+            Waker::default(),
+        );
+        let addr = server.bound_addr().expect("bound on loopback");
+        let resp = http_get(addr, "/api/v1/status", None);
+        assert!(resp.starts_with("HTTP/1.1 401 Unauthorized"));
         server.stop();
     }
 

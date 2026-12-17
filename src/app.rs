@@ -2722,6 +2722,10 @@ impl App {
             }
             return;
         }
+        if self.settings.local_api.token.trim().is_empty() {
+            self.settings.local_api.token = crate::local_api::generate_token();
+            self.save_settings();
+        }
         let needs_restart = match &self.local_api {
             None => true,
             Some(server) => server.config() != &self.settings.local_api,
