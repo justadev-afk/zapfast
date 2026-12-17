@@ -1,0 +1,160 @@
+name: Fork Release (macOS & Windows)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag name (e.g. v0.22.1-api.1). Defaults to v<Cargo.toml version>-api.<run_number>."
+        required: false
+        default: ""
+  push:
+    tags:
+      - "fork-v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Prepare release tag
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: meta
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [ "${{ github.event_name }}" = "push" ]; then
+            tag="${GITHUB_REF_NAME}"
+          elif [ -n "${{ inputs.tag }}" ]; then
+            tag="${{ inputs.tag }}"
+          else
+            tag="v${version}-api.${GITHUB_RUN_NUMBER}"
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+  macos:
+    name: Build macOS (universal)
+    needs: prepare
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - name: Build arm64 and x86_64 release binaries
+        run: |
+          cargo build --locked --release --target aarch64-apple-darwin
+          cargo build --locked --release --target x86_64-apple-darwin
+      - name: Create universal binary and ZapFast.app
+        run: |
+          mkdir -p universal dist/dmg-root
+          lipo -create \
+            target/aarch64-apple-darwin/release/zapfast \
+            target/x86_64-apple-darwin/release/zapfast \
+            -output universal/zapfast
+          rm -rf target
+          bash packaging/macos/bundle.sh universal/zapfast dist/dmg-root/ZapFast.app "${{ needs.prepare.outputs.version }}"
+          ln -s /Applications dist/dmg-root/Applications
+          cp README.md LICENSE THIRD-PARTY-NOTICES.md dist/dmg-root/
+      - name: Pack DMG
+        run: |
+          hdiutil create \
+            -volname "ZapFast ${{ needs.prepare.outputs.tag }}" \
+            -srcfolder dist/dmg-root \
+            -ov \
+            -format UDZO \
+            "dist/zapfast-${{ needs.prepare.outputs.tag }}-macos-universal.dmg"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos-universal
+          path: dist/*.dmg
+          if-no-files-found: error
+
+  windows:
+    name: Build Windows (x64)
+    needs: prepare
+    runs-on: windows-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - run: rustup target add x86_64-pc-windows-msvc
+      - name: Build Windows x64 release binary
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc
+      - name: Package portable ZIP
+        shell: bash
+        run: |
+          name="zapfast-${{ needs.prepare.outputs.tag }}-windows-x64"
+          mkdir -p "dist/$name"
+          cp target/x86_64-pc-windows-msvc/release/zapfast.exe "dist/$name/"
+          cp README.md LICENSE THIRD-PARTY-NOTICES.md packaging/zapfast-portable.txt "dist/$name/"
+          cp -r skills "dist/$name/"
+          cd dist
+          7z a "$name.zip" "$name"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-x64
+          path: dist/*.zip
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [prepare, macos, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate checksums and release notes
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        shell: bash
+        run: |
+          cd dist
+          sha256sum zapfast-* > checksums.txt
+          cat checksums.txt
+          cd ..
+          cat > release-notes.md <<EOF
+          ## ZapFast Fork Build (with Opt-In Local REST API & Swagger UI)
+
+          Tracks upstream \`crmne/zapfast\` and adds an opt-in localhost-only REST API (\`127.0.0.1\`) with an auto-generated 256-bit Bearer API key, OpenAPI 3.0.3 / Swagger UI (\`/docs\`), SSE event stream (\`/api/v1/events\`), and a reusable agent skill (\`skills/zapfast/SKILL.md\`).
+
+          ### Downloads
+          - **macOS (Apple Silicon & Intel):** \`zapfast-${RELEASE_TAG}-macos-universal.dmg\`
+            - Open the DMG and drag **ZapFast.app** into **Applications**.
+            - Because fork builds are ad-hoc signed (not notarized with an Apple Developer ID), run this once if macOS blocks opening it:
+              \`\`\`sh
+              xattr -cr /Applications/ZapFast.app
+              \`\`\`
+          - **Windows (x64, works on x64 & ARM64):** \`zapfast-${RELEASE_TAG}-windows-x64.zip\`
+            - Extract and run \`zapfast.exe\` (Windows SmartScreen may show a warning for unsigned fork builds — click **More info → Run anyway**).
+
+          ### Enable the Local REST API
+          1. Open **Settings → Local API → Enable local REST API** (disabled by default).
+          2. Click **Copy** next to **API key (Bearer)** (automatically generated).
+          3. Open Swagger UI at \`http://127.0.0.1:17845/docs\` or install the agent skill from [\`skills/zapfast/SKILL.md\`](https://github.com/justadev-afk/zapfast/blob/main/skills/zapfast/SKILL.md).
+          EOF
+      - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: ZapFast ${{ needs.prepare.outputs.tag }}
+          body_path: release-notes.md
+          files: dist/*
+          draft: false
+          prerelease: false
+          make_latest: true
