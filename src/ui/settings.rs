@@ -951,6 +951,108 @@ fn sections(app: &App) -> Vec<Section> {
         },
     );
 
+    let mut local_api = Section::new(Text::from("Local API"));
+    local_api.toggle(
+        "Enable local REST API",
+        "Starts a localhost-only (127.0.0.1) REST API with Swagger UI to list chats, read messages, and send messages. Off by default.",
+        |s| &mut s.local_api.enabled,
+    );
+    local_api.row(
+        "Port",
+        "Loopback TCP port (1024–65535). Changes take effect when applied.",
+        move |ui, app| {
+            let trimmed = app.local_api_port_input.trim().to_owned();
+            let parsed = trimmed.parse::<u16>().ok().filter(|&p| p >= 1024);
+            let dirty = parsed.is_some_and(|p| p != app.settings.local_api.port);
+            if theme::soft_button(ui, &palette, None, "Apply", false).clicked()
+                && let Some(port) = parsed
+                && port != app.settings.local_api.port
+            {
+                app.settings.local_api.port = port;
+                app.local_api_port_input = port.to_string();
+                app.actions.push(Action::SettingsChanged);
+            }
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut app.local_api_port_input)
+                    .font(theme::regular(13.0))
+                    .text_color(palette.text)
+                    .desired_width(84.0),
+            );
+            if response.lost_focus()
+                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                && dirty
+                && let Some(port) = parsed
+            {
+                app.settings.local_api.port = port;
+                app.local_api_port_input = port.to_string();
+                app.actions.push(Action::SettingsChanged);
+            }
+        },
+    );
+    let has_token = !app.settings.local_api.token.is_empty();
+    local_api.row(
+        "Bearer token",
+        "Optional. When set, /api/v1/* routes require Authorization: Bearer <token>.",
+        move |ui, app| {
+            if has_token && theme::soft_button(ui, &palette, None, "Clear", false).clicked() {
+                app.settings.local_api.token.clear();
+                app.actions.push(Action::SettingsChanged);
+            }
+            if theme::soft_button(ui, &palette, None, "Generate", false).clicked() {
+                app.settings.local_api.token = crate::local_api::generate_token();
+                app.actions.push(Action::SettingsChanged);
+            }
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut app.settings.local_api.token)
+                    .font(theme::regular(13.0))
+                    .text_color(palette.text)
+                    .desired_width(180.0),
+            );
+            if response.changed() {
+                app.actions.push(Action::SettingsChanged);
+            }
+        },
+    );
+    if app.settings.local_api.enabled {
+        let (title, detail, docs_url, base_url) = if let Some(addr) = app.local_api_bound_addr() {
+            (
+                "Swagger UI",
+                format!("Listening on http://{addr} — OpenAPI at /openapi.json"),
+                Some(format!("http://{addr}/docs")),
+                Some(format!("http://{addr}")),
+            )
+        } else if let Some(err) = app.local_api_error() {
+            ("Local API status", format!("Error: {err}"), None, None)
+        } else {
+            (
+                "Local API status",
+                format!("Starting on 127.0.0.1:{}…", app.settings.local_api.port),
+                None,
+                None,
+            )
+        };
+        local_api.row(title, detail, move |ui, app| {
+            if let Some(url) = docs_url.clone()
+                && theme::soft_button(
+                    ui,
+                    &palette,
+                    Some(Icon::ExternalLink),
+                    "Open Swagger UI",
+                    false,
+                )
+                .clicked()
+            {
+                app.actions.push(Action::OpenUrl(url));
+            }
+            if let Some(base) = base_url.clone()
+                && theme::soft_button(ui, &palette, None, "Copy URL", false).clicked()
+            {
+                ui.ctx().copy_text(base);
+                app.toast("Copied API URL");
+            }
+        });
+    }
+
     let mut about_section = Section::new(translated(locale, "About"));
     about_section.block(
         vec![
@@ -970,6 +1072,7 @@ fn sections(app: &App) -> Vec<Section> {
         system,
         account_section,
         files,
+        local_api,
         about_section,
     ]
 }

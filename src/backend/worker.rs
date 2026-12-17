@@ -9591,6 +9591,20 @@ impl Worker {
                     waker.wake();
                 });
             }
+            Command::LocalApiQuery { query, reply } => {
+                let response = self.handle_local_api_query(query);
+                let _ = reply.send(response);
+            }
+            Command::LocalApiSendText {
+                chat,
+                text,
+                quoting,
+                mentions,
+                reply,
+            } => {
+                let response = self.local_api_send_text(chat, text, quoting, mentions);
+                let _ = reply.send(response);
+            }
             Command::CheckForUpdates => {
                 let events = self.events.clone();
                 let waker = self.waker.clone();
@@ -10905,6 +10919,190 @@ impl Worker {
             expiration,
             None,
         ));
+    }
+
+    /// Executes a read-only archive query for the opt-in local REST API.
+    fn handle_local_api_query(
+        &self,
+        query: crate::local_api::WorkerQuery,
+    ) -> crate::local_api::ApiResponse {
+        use crate::local_api::{ApiMessage, ApiResponse, WorkerQuery};
+        match query {
+            WorkerQuery::ChatMessages {
+                chat,
+                before_timestamp,
+                before_id,
+                after_timestamp,
+                limit,
+            } => {
+                if let Ok(Some(info)) = self.archive.chat(&chat)
+                    && info.locked
+                {
+                    return ApiResponse::error(403, "Chat is locked");
+                }
+                let before = before_timestamp.map(|ts| (ts, before_id.as_deref().unwrap_or("")));
+                match self.archive.messages(&chat, before, limit) {
+                    Ok(mut rows) => {
+                        if let Some(after) = after_timestamp {
+                            rows.retain(|m| m.timestamp > after);
+                        }
+                        let messages: Vec<ApiMessage> =
+                            rows.iter().map(ApiMessage::from_message).collect();
+                        let count = messages.len();
+                        ApiResponse::json(
+                            200,
+                            &serde_json::json!({
+                                "chat": chat,
+                                "count": count,
+                                "messages": messages,
+                            }),
+                        )
+                    }
+                    Err(err) => ApiResponse::error(500, format!("Archive read failed: {err}")),
+                }
+            }
+            WorkerQuery::RecentMessages {
+                since,
+                incoming_only,
+                limit,
+            } => match self.archive.recent_messages(since, incoming_only, limit) {
+                Ok(rows) => {
+                    let messages: Vec<ApiMessage> =
+                        rows.iter().map(ApiMessage::from_message).collect();
+                    let count = messages.len();
+                    ApiResponse::json(
+                        200,
+                        &serde_json::json!({
+                            "count": count,
+                            "messages": messages,
+                        }),
+                    )
+                }
+                Err(err) => ApiResponse::error(500, format!("Archive read failed: {err}")),
+            },
+            WorkerQuery::SearchMessages { query, chat, limit } => {
+                let locked_chats: std::collections::HashSet<String> = self
+                    .archive
+                    .chats()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|c| c.locked)
+                    .map(|c| c.id)
+                    .collect();
+                let result = if let Some(chat_id) = chat.as_deref() {
+                    if locked_chats.contains(chat_id) {
+                        return ApiResponse::error(403, "Chat is locked");
+                    }
+                    self.archive
+                        .search_chat_messages(chat_id, &query, None, None, limit)
+                } else {
+                    self.archive.search_messages(&query, limit)
+                };
+                match result {
+                    Ok(rows) => {
+                        let messages: Vec<ApiMessage> = rows
+                            .iter()
+                            .filter(|m| !locked_chats.contains(&m.chat))
+                            .map(ApiMessage::from_message)
+                            .collect();
+                        let count = messages.len();
+                        ApiResponse::json(
+                            200,
+                            &serde_json::json!({
+                                "query": query,
+                                "chat": chat,
+                                "count": count,
+                                "messages": messages,
+                            }),
+                        )
+                    }
+                    Err(err) => ApiResponse::error(500, format!("Archive search failed: {err}")),
+                }
+            }
+        }
+    }
+
+    /// Sends a text message requested via the opt-in local REST API, returning
+    /// the generated message id immediately once queued.
+    fn local_api_send_text(
+        &mut self,
+        chat: ChatId,
+        text: String,
+        quoting: Option<crate::model::ReplyTarget>,
+        mut mentions: Vec<String>,
+    ) -> crate::local_api::ApiResponse {
+        use crate::local_api::ApiResponse;
+        if let Ok(Some(info)) = self.archive.chat(&chat)
+            && info.locked
+        {
+            return ApiResponse::error(403, "Chat is locked");
+        }
+        if self.blocklist.contains(&self.canonical_str(&chat)) {
+            return ApiResponse::error(403, "Contact is blocked");
+        }
+        if !self.destination_writable(&chat) {
+            return ApiResponse::error(403, "This conversation is read-only");
+        }
+        let (context, shown) = match self.quote_target(&chat, quoting.as_ref()) {
+            Ok(Some((context, shown))) => (Some(context), Some(shown)),
+            Ok(None) => (None, None),
+            Err(reason) => {
+                return ApiResponse::error(400, format!("Invalid reply_to target: {reason:?}"));
+            }
+        };
+        let Some(jid) = Self::jid_of(&chat) else {
+            return ApiResponse::error(400, format!("Invalid chat JID: {chat}"));
+        };
+        let Some(client) = self.connected_client() else {
+            return ApiResponse::error(503, "WhatsApp account is not connected");
+        };
+        if self.wants_mention_all(&chat, &text) {
+            crate::mentions::push_everyone_id(&mut mentions);
+        }
+        let (mut message, content, thumbnail) = self.compose_text(text, context, &mentions, None);
+        let expiration = self.apply_ephemeral(&chat, &mut message);
+        let mentions = self.mentions_of(&mentions);
+        let id = client.generate_message_id().into_string();
+        let timestamp = crate::util::now();
+        let row = Message {
+            id: id.clone(),
+            chat: chat.clone(),
+            sender: self.me(),
+            sender_name: None,
+            from_me: true,
+            timestamp,
+            content,
+            status: Delivery::Pending,
+            delivered_at: None,
+            read_at: None,
+            quoted: shown,
+            reactions: Vec::new(),
+            history_order: None,
+            edited: false,
+            mentions,
+            forwarded: false,
+            thumbnail,
+        };
+        self.store_message(row, Some(message.encode_to_vec()), None);
+        tokio::spawn(send_outgoing(
+            client,
+            self.commands.clone(),
+            chat.clone(),
+            jid,
+            id.clone(),
+            message,
+            expiration,
+            None,
+        ));
+        ApiResponse::json(
+            201,
+            &serde_json::json!({
+                "id": id,
+                "chat": chat,
+                "timestamp": timestamp,
+                "status": "pending",
+            }),
+        )
     }
 
     /// Builds the outgoing body, its stored content and thumbnail. A preview

@@ -1084,6 +1084,12 @@ pub struct App {
     announced_offline: bool,
     /// "Connecting" is spoken once per offline episode, not on every retry.
     announced_connecting: bool,
+    /// Opt-in local-only REST API server (`127.0.0.1`). `None` when disabled.
+    local_api: Option<crate::local_api::LocalApiServer>,
+    /// True for interactive app runs; false for headless/demo/test runs.
+    local_api_allowed: bool,
+    /// Editable port string in Settings -> Local API.
+    pub local_api_port_input: String,
 }
 
 /// A message that flashes after a jump to it, as WhatsApp does.
@@ -1544,6 +1550,7 @@ impl App {
             .min(accounts.len() - 1);
         let mut app = Self::with_accounts(dirs, settings, roster, accounts, active, waker.clone());
         app.pauses_media = true;
+        app.local_api_allowed = true;
         app.call_tones = crate::call_tones::Tones::new(true);
         app.badge = Some(crate::notify::Badge::new(fastframe_desktop::desktop_entry(
             "zapfast",
@@ -1677,6 +1684,7 @@ impl App {
         // With a password set, ZapFast starts locked.
         let app_lock = crate::app_lock::AppLock::new(settings.app_lock_hash.is_some());
         let tray_lockable = settings.app_lock_hash.is_some();
+        let local_api_port_input = settings.local_api.port.to_string();
         let mut app = Self {
             dirs,
             settings,
@@ -1942,6 +1950,9 @@ impl App {
             announcer: Default::default(),
             announced_offline: false,
             announced_connecting: false,
+            local_api: None,
+            local_api_allowed: false,
+            local_api_port_input,
         };
         // A hand-edited speed snaps to a supported one, so a speed control
         // always shows the speed that plays.
@@ -2689,6 +2700,584 @@ impl App {
                         });
                     }
                 }
+            }
+        }
+    }
+
+    /// Loopback address the opt-in local REST API is bound to, if running.
+    pub fn local_api_bound_addr(&self) -> Option<std::net::SocketAddr> {
+        self.local_api.as_ref()?.bound_addr()
+    }
+
+    /// Last bind/startup error reported by the opt-in local REST API, if any.
+    pub fn local_api_error(&self) -> Option<&str> {
+        self.local_api.as_ref()?.last_error()
+    }
+
+    /// Starts, restarts, or stops the opt-in local REST API to match settings.
+    fn sync_local_api(&mut self) {
+        if !self.local_api_allowed || !self.settings.local_api.enabled {
+            if let Some(mut server) = self.local_api.take() {
+                server.stop();
+            }
+            return;
+        }
+        let needs_restart = match &self.local_api {
+            None => true,
+            Some(server) => server.config() != &self.settings.local_api,
+        };
+        if needs_restart {
+            if let Some(mut server) = self.local_api.take() {
+                server.stop();
+            }
+            self.local_api = Some(crate::local_api::LocalApiServer::start(
+                self.settings.local_api.clone(),
+                self.waker.clone(),
+            ));
+        }
+    }
+
+    /// Broadcasts selected live backend events to SSE `/api/v1/events` clients.
+    fn publish_local_api_event(&self, account_id: &str, event: &Event) {
+        let Some(server) = &self.local_api else {
+            return;
+        };
+        if self.app_lock.is_locked() {
+            return;
+        }
+        use crate::local_api::{ApiChat, ApiEvent, ApiMessage};
+        let is_locked_chat = |chat_id: &str| {
+            self.accounts
+                .iter()
+                .find(|a| a.id.0 == account_id)
+                .and_then(|a| a.chats.iter().find(|c| c.id == chat_id))
+                .is_some_and(|c| c.locked)
+        };
+        match event {
+            Event::Incoming { chat, message, .. } => {
+                if !is_locked_chat(chat) {
+                    server.publish(ApiEvent::IncomingMessage {
+                        account: account_id.to_owned(),
+                        chat: chat.clone(),
+                        message: ApiMessage::from_message(message),
+                    });
+                }
+            }
+            Event::MessageUpdated(message) => {
+                if !is_locked_chat(&message.chat) {
+                    server.publish(ApiEvent::MessageUpdated {
+                        account: account_id.to_owned(),
+                        chat: message.chat.clone(),
+                        message: ApiMessage::from_message(message),
+                    });
+                }
+            }
+            Event::ChatUpdated(chat) => {
+                if !chat.locked {
+                    server.publish(ApiEvent::ChatUpdated {
+                        account: account_id.to_owned(),
+                        chat: ApiChat::from_chat(chat, false),
+                    });
+                }
+            }
+            Event::Link(status) => {
+                server.publish(ApiEvent::LinkStatus {
+                    account: account_id.to_owned(),
+                    status: status.log_label().to_owned(),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn api_account_index(
+        &self,
+        account: Option<&str>,
+    ) -> Result<usize, crate::local_api::ApiResponse> {
+        let Some(want) = account.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(self.active);
+        };
+        self.accounts
+            .iter()
+            .position(|a| a.id.0 == want)
+            .ok_or_else(|| {
+                crate::local_api::ApiResponse::error(404, format!("Unknown account id: {want}"))
+            })
+    }
+
+    fn api_accounts_snapshot(&self) -> Vec<crate::local_api::ApiAccount> {
+        self.accounts
+            .iter()
+            .enumerate()
+            .map(|(index, account)| crate::local_api::ApiAccount {
+                id: account.id.0.clone(),
+                active: index == self.active,
+                me: account.me.clone(),
+                name: account.me_name.clone(),
+                link_status: account.link.log_label().to_owned(),
+                connected: account.link.is_connected(),
+                unread_chats: account.unread_chat_count(),
+                notifications: account.settings.notifications,
+            })
+            .collect()
+    }
+
+    /// Processes queued HTTP requests from the opt-in local REST API.
+    fn handle_local_api_commands(&mut self) {
+        let commands = match &self.local_api {
+            Some(server) => server.poll_commands(),
+            None => return,
+        };
+        if commands.is_empty() {
+            return;
+        }
+        use crate::local_api::{
+            ApiChat, ApiCommand, ApiContact, ApiResponse, ArchivedFilter, WorkerQuery,
+        };
+        let locked = self.app_lock.is_locked();
+        let port = self.local_api_bound_addr().map(|a| a.port());
+        for command in commands {
+            if let ApiCommand::Health { reply } = command {
+                let _ = reply.send(ApiResponse::json(
+                    200,
+                    &serde_json::json!({
+                        "ok": true,
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "locked": locked,
+                        "port": port,
+                    }),
+                ));
+                continue;
+            }
+            if locked {
+                let reply = match command {
+                    ApiCommand::Health { reply }
+                    | ApiCommand::Status { reply }
+                    | ApiCommand::ListAccounts { reply }
+                    | ApiCommand::ListChats { reply, .. }
+                    | ApiCommand::GetChat { reply, .. }
+                    | ApiCommand::ListContacts { reply, .. }
+                    | ApiCommand::GetMessages { reply, .. }
+                    | ApiCommand::RecentMessages { reply, .. }
+                    | ApiCommand::SearchMessages { reply, .. }
+                    | ApiCommand::SendText { reply, .. }
+                    | ApiCommand::SendFiles { reply, .. }
+                    | ApiCommand::React { reply, .. }
+                    | ApiCommand::MarkRead { reply, .. }
+                    | ApiCommand::MarkUnread { reply, .. } => reply,
+                };
+                let _ = reply.send(ApiResponse::error(423, "ZapFast is locked"));
+                continue;
+            }
+            match command {
+                ApiCommand::Health { .. } => {}
+                ApiCommand::Status { reply } => {
+                    let accounts = self.api_accounts_snapshot();
+                    let active_account = self.accounts[self.active].id.0.clone();
+                    let _ = reply.send(ApiResponse::json(
+                        200,
+                        &serde_json::json!({
+                            "version": env!("CARGO_PKG_VERSION"),
+                            "locked": false,
+                            "active_account": active_account,
+                            "accounts": accounts,
+                        }),
+                    ));
+                }
+                ApiCommand::ListAccounts { reply } => {
+                    let accounts = self.api_accounts_snapshot();
+                    let active_account = self.accounts[self.active].id.0.clone();
+                    let _ = reply.send(ApiResponse::json(
+                        200,
+                        &serde_json::json!({
+                            "active_account": active_account,
+                            "accounts": accounts,
+                        }),
+                    ));
+                }
+                ApiCommand::ListChats {
+                    account,
+                    query,
+                    unread_only,
+                    archived,
+                    kind,
+                    limit,
+                    offset,
+                    reply,
+                } => match self.api_account_index(account.as_deref()) {
+                    Err(resp) => {
+                        let _ = reply.send(resp);
+                    }
+                    Ok(idx) => {
+                        let acc = &self.accounts[idx];
+                        let needle = query
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(crate::util::search_key);
+                        let kind_filter = kind.as_deref().map(str::to_ascii_lowercase);
+                        let mut matched: Vec<ApiChat> = acc
+                            .chats
+                            .iter()
+                            .filter(|c| !c.locked && !c.is_parent_group)
+                            .filter(|c| match archived {
+                                ArchivedFilter::Exclude => !c.archived,
+                                ArchivedFilter::Include => true,
+                                ArchivedFilter::Only => c.archived,
+                            })
+                            .filter(|c| !unread_only || c.looks_unread())
+                            .filter(|c| {
+                                kind_filter
+                                    .as_deref()
+                                    .is_none_or(|k| crate::local_api::chat_kind_str(c.kind) == k)
+                            })
+                            .filter(|c| {
+                                let Some(needle) = needle.as_deref() else {
+                                    return true;
+                                };
+                                crate::util::search_key(&c.name).contains(needle)
+                                    || c.id.to_ascii_lowercase().contains(needle)
+                                    || c.last.as_ref().is_some_and(|last| {
+                                        crate::util::search_key(&last.summary).contains(needle)
+                                    })
+                            })
+                            .map(|c| ApiChat::from_chat(c, false))
+                            .collect();
+                        let total = matched.len();
+                        let page: Vec<ApiChat> =
+                            matched.drain(..).skip(offset).take(limit).collect();
+                        let count = page.len();
+                        let _ = reply.send(ApiResponse::json(
+                            200,
+                            &serde_json::json!({
+                                "account": acc.id.0,
+                                "total": total,
+                                "count": count,
+                                "offset": offset,
+                                "chats": page,
+                            }),
+                        ));
+                    }
+                },
+                ApiCommand::GetChat {
+                    account,
+                    chat,
+                    reply,
+                } => match self.api_account_index(account.as_deref()) {
+                    Err(resp) => {
+                        let _ = reply.send(resp);
+                    }
+                    Ok(idx) => {
+                        let acc = &self.accounts[idx];
+                        match acc.chats.iter().find(|c| c.id == chat) {
+                            None => {
+                                let _ = reply.send(ApiResponse::error(
+                                    404,
+                                    format!("Chat not found: {chat}"),
+                                ));
+                            }
+                            Some(found) if found.locked => {
+                                let _ = reply.send(ApiResponse::error(403, "Chat is locked"));
+                            }
+                            Some(found) => {
+                                let _ = reply.send(ApiResponse::json(
+                                    200,
+                                    &serde_json::json!({
+                                        "account": acc.id.0,
+                                        "chat": ApiChat::from_chat(found, true),
+                                    }),
+                                ));
+                            }
+                        }
+                    }
+                },
+                ApiCommand::ListContacts {
+                    account,
+                    query,
+                    limit,
+                    reply,
+                } => match self.api_account_index(account.as_deref()) {
+                    Err(resp) => {
+                        let _ = reply.send(resp);
+                    }
+                    Ok(idx) => {
+                        let acc = &self.accounts[idx];
+                        let needle = query
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(crate::util::search_key);
+                        let mut contacts: Vec<ApiContact> = acc
+                            .contacts
+                            .values()
+                            .filter(|c| {
+                                let Some(needle) = needle.as_deref() else {
+                                    return true;
+                                };
+                                c.id.to_ascii_lowercase().contains(needle)
+                                    || c.display_name().is_some_and(|n| {
+                                        crate::util::search_key(n).contains(needle)
+                                    })
+                                    || c.push_name.as_deref().is_some_and(|n| {
+                                        crate::util::search_key(n).contains(needle)
+                                    })
+                            })
+                            .map(ApiContact::from_contact)
+                            .collect();
+                        contacts.sort_by(|a, b| {
+                            a.display_name
+                                .as_deref()
+                                .unwrap_or(&a.id)
+                                .cmp(b.display_name.as_deref().unwrap_or(&b.id))
+                        });
+                        let total = contacts.len();
+                        contacts.truncate(limit);
+                        let count = contacts.len();
+                        let _ = reply.send(ApiResponse::json(
+                            200,
+                            &serde_json::json!({
+                                "account": acc.id.0,
+                                "total": total,
+                                "count": count,
+                                "contacts": contacts,
+                            }),
+                        ));
+                    }
+                },
+                ApiCommand::GetMessages {
+                    account,
+                    chat,
+                    before_timestamp,
+                    before_id,
+                    after_timestamp,
+                    limit,
+                    reply,
+                } => match self.api_account_index(account.as_deref()) {
+                    Err(resp) => {
+                        let _ = reply.send(resp);
+                    }
+                    Ok(idx) => {
+                        self.accounts[idx].backend.send(Command::LocalApiQuery {
+                            query: WorkerQuery::ChatMessages {
+                                chat,
+                                before_timestamp,
+                                before_id,
+                                after_timestamp,
+                                limit,
+                            },
+                            reply,
+                        });
+                    }
+                },
+                ApiCommand::RecentMessages {
+                    account,
+                    since,
+                    incoming_only,
+                    limit,
+                    reply,
+                } => match self.api_account_index(account.as_deref()) {
+                    Err(resp) => {
+                        let _ = reply.send(resp);
+                    }
+                    Ok(idx) => {
+                        self.accounts[idx].backend.send(Command::LocalApiQuery {
+                            query: WorkerQuery::RecentMessages {
+                                since,
+                                incoming_only,
+                                limit,
+                            },
+                            reply,
+                        });
+                    }
+                },
+                ApiCommand::SearchMessages {
+                    account,
+                    query,
+                    chat,
+                    limit,
+                    reply,
+                } => match self.api_account_index(account.as_deref()) {
+                    Err(resp) => {
+                        let _ = reply.send(resp);
+                    }
+                    Ok(idx) => {
+                        self.accounts[idx].backend.send(Command::LocalApiQuery {
+                            query: WorkerQuery::SearchMessages { query, chat, limit },
+                            reply,
+                        });
+                    }
+                },
+                ApiCommand::SendText {
+                    account,
+                    chat,
+                    text,
+                    reply_to,
+                    mentions,
+                    reply,
+                } => match self.api_account_index(account.as_deref()) {
+                    Err(resp) => {
+                        let _ = reply.send(resp);
+                    }
+                    Ok(idx) => {
+                        self.accounts[idx].backend.send(Command::LocalApiSendText {
+                            chat,
+                            text,
+                            quoting: reply_to.map(crate::model::ReplyTarget::from),
+                            mentions,
+                            reply,
+                        });
+                    }
+                },
+                ApiCommand::SendFiles {
+                    account,
+                    chat,
+                    paths,
+                    caption,
+                    as_document,
+                    reply_to,
+                    reply,
+                } => match self.api_account_index(account.as_deref()) {
+                    Err(resp) => {
+                        let _ = reply.send(resp);
+                    }
+                    Ok(idx) => {
+                        let acc = &self.accounts[idx];
+                        if acc.chats.iter().any(|c| c.id == chat && c.locked) {
+                            let _ = reply.send(ApiResponse::error(403, "Chat is locked"));
+                            continue;
+                        }
+                        if !acc.link.is_connected() {
+                            let _ = reply
+                                .send(ApiResponse::error(503, "WhatsApp account is not connected"));
+                            continue;
+                        }
+                        let mut resolved = Vec::with_capacity(paths.len());
+                        let mut bad_path = None;
+                        for raw in &paths {
+                            let path = std::path::PathBuf::from(raw);
+                            if !path.is_file() {
+                                bad_path = Some(raw.clone());
+                                break;
+                            }
+                            resolved.push(path);
+                        }
+                        if let Some(missing) = bad_path {
+                            let _ = reply.send(ApiResponse::error(
+                                400,
+                                format!("File does not exist or is not a regular file: {missing}"),
+                            ));
+                            continue;
+                        }
+                        acc.backend.send(Command::SendFiles {
+                            chat: chat.clone(),
+                            paths: resolved,
+                            documents: as_document,
+                            view_once: false,
+                            caption,
+                            mentions: Vec::new(),
+                            quoting: reply_to.map(crate::model::ReplyTarget::from),
+                        });
+                        let _ = reply.send(ApiResponse::json(
+                            202,
+                            &serde_json::json!({
+                                "queued": true,
+                                "chat": chat,
+                                "files": paths,
+                            }),
+                        ));
+                    }
+                },
+                ApiCommand::React {
+                    account,
+                    chat,
+                    message_id,
+                    emoji,
+                    reply,
+                } => match self.api_account_index(account.as_deref()) {
+                    Err(resp) => {
+                        let _ = reply.send(resp);
+                    }
+                    Ok(idx) => {
+                        let acc = &self.accounts[idx];
+                        if acc.chats.iter().any(|c| c.id == chat && c.locked) {
+                            let _ = reply.send(ApiResponse::error(403, "Chat is locked"));
+                            continue;
+                        }
+                        if !acc.link.is_connected() {
+                            let _ = reply
+                                .send(ApiResponse::error(503, "WhatsApp account is not connected"));
+                            continue;
+                        }
+                        acc.backend.send(Command::React {
+                            chat: chat.clone(),
+                            message: message_id.clone(),
+                            emoji: emoji.clone(),
+                        });
+                        let _ = reply.send(ApiResponse::json(
+                            200,
+                            &serde_json::json!({
+                                "ok": true,
+                                "chat": chat,
+                                "message_id": message_id,
+                                "emoji": emoji,
+                            }),
+                        ));
+                    }
+                },
+                ApiCommand::MarkRead {
+                    account,
+                    chat,
+                    receipts,
+                    reply,
+                } => match self.api_account_index(account.as_deref()) {
+                    Err(resp) => {
+                        let _ = reply.send(resp);
+                    }
+                    Ok(idx) => {
+                        let acc = &self.accounts[idx];
+                        if acc.chats.iter().any(|c| c.id == chat && c.locked) {
+                            let _ = reply.send(ApiResponse::error(403, "Chat is locked"));
+                            continue;
+                        }
+                        let send_receipts = receipts.unwrap_or(self.settings.send_read_receipts);
+                        acc.backend.send(Command::MarkRead {
+                            chat: chat.clone(),
+                            receipts: send_receipts,
+                        });
+                        let _ = reply.send(ApiResponse::json(
+                            200,
+                            &serde_json::json!({
+                                "ok": true,
+                                "chat": chat,
+                                "receipts": send_receipts,
+                            }),
+                        ));
+                    }
+                },
+                ApiCommand::MarkUnread {
+                    account,
+                    chat,
+                    reply,
+                } => match self.api_account_index(account.as_deref()) {
+                    Err(resp) => {
+                        let _ = reply.send(resp);
+                    }
+                    Ok(idx) => {
+                        let acc = &self.accounts[idx];
+                        if acc.chats.iter().any(|c| c.id == chat && c.locked) {
+                            let _ = reply.send(ApiResponse::error(403, "Chat is locked"));
+                            continue;
+                        }
+                        acc.backend.send(Command::MarkUnread(chat.clone()));
+                        let _ = reply.send(ApiResponse::json(
+                            200,
+                            &serde_json::json!({
+                                "ok": true,
+                                "chat": chat,
+                            }),
+                        ));
+                    }
+                },
             }
         }
     }
@@ -4247,6 +4836,7 @@ impl App {
                     removed.push(index);
                     continue;
                 }
+                self.publish_local_api_event(&origin.0, &event);
                 self.events_hidden = !live;
                 self.apply_backend_event(event, live);
                 self.events_hidden = false;
@@ -11689,6 +12279,8 @@ impl App {
         #[cfg(target_os = "macos")]
         self.actions.extend(crate::macos::drain(self.window_hidden));
         self.handle_control_commands();
+        self.sync_local_api();
+        self.handle_local_api_commands();
         self.poll_custom_themes();
         let wallpaper = self.account().settings.wallpaper_image.clone();
         self.wallpaper_image.sync(wallpaper.as_deref(), &self.waker);
@@ -13277,6 +13869,9 @@ impl App {
     }
 
     pub fn shutdown(&mut self) {
+        if let Some(mut server) = self.local_api.take() {
+            server.stop();
+        }
         self.call_tones.set(None);
         self.save_state();
         self.flush_open_draft();

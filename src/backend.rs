@@ -1338,6 +1338,19 @@ pub enum Command {
         prepared: Box<crate::updates::Prepared>,
         arguments: Vec<String>,
     },
+    /// Read-only archive query from the opt-in local REST API.
+    LocalApiQuery {
+        query: crate::local_api::WorkerQuery,
+        reply: crate::local_api::ApiReply,
+    },
+    /// Text send from the opt-in local REST API, returning the generated id or error.
+    LocalApiSendText {
+        chat: ChatId,
+        text: String,
+        quoting: Option<crate::model::ReplyTarget>,
+        mentions: Vec<String>,
+        reply: crate::local_api::ApiReply,
+    },
 }
 
 #[derive(Debug)]

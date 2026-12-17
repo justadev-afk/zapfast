@@ -562,6 +562,37 @@ pub struct Settings {
     /// The microphone, speaker and camera picked in Settings, for recording,
     /// playback and calls alike.
     pub devices: DevicePreferences,
+    /// Opt-in local-only REST API + Swagger UI (`127.0.0.1`). Off by default.
+    #[serde(default)]
+    pub local_api: LocalApiSettings,
+}
+
+/// Default loopback port for the opt-in local REST API.
+pub const DEFAULT_LOCAL_API_PORT: u16 = 17845;
+
+/// Preferences for the opt-in local-only REST API (`127.0.0.1`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalApiSettings {
+    /// Start the HTTP server on `127.0.0.1`. Off by default so nothing listens
+    /// unless explicitly turned on in Settings.
+    pub enabled: bool,
+    /// Loopback TCP port (`127.0.0.1:<port>`).
+    pub port: u16,
+    /// Optional Bearer token. When non-empty, `/api/v1/*` routes require
+    /// `Authorization: Bearer <token>` (or `?token=<token>` on SSE).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub token: String,
+}
+
+impl Default for LocalApiSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: DEFAULT_LOCAL_API_PORT,
+            token: String::new(),
+        }
+    }
 }
 
 /// The devices picked in Settings, each by the system's own id for it
@@ -734,6 +765,7 @@ impl Default for Settings {
             window_y: None,
             window_maximized: false,
             devices: DevicePreferences::default(),
+            local_api: LocalApiSettings::default(),
         }
     }
 }

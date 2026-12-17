@@ -2269,6 +2269,37 @@ impl Archive {
         rows.collect()
     }
 
+    /// Returns the newest messages across all chats (excluding locked chats),
+    /// optionally filtered to `timestamp >= since` and/or incoming-only.
+    pub fn recent_messages(
+        &self,
+        since: Option<i64>,
+        incoming_only: bool,
+        limit: usize,
+    ) -> Result<Vec<Message>> {
+        let sql = format!(
+            "SELECT {BARE_COLUMNS}
+             FROM messages
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM chats c WHERE c.id = messages.chat AND c.locked != 0
+             )
+               AND timestamp >= ?1
+               AND (?2 = 0 OR from_me = 0)
+             ORDER BY timestamp DESC, COALESCE(history_order, 9223372036854775807) DESC, rowid DESC
+             LIMIT ?3"
+        );
+        let mut statement = self.connection.prepare(&sql)?;
+        let rows = statement.query_map(
+            params![
+                since.unwrap_or(i64::MIN),
+                i64::from(incoming_only),
+                limit as i64
+            ],
+            searched_message,
+        )?;
+        rows.collect()
+    }
+
     /// Runs `sql` on the archive, for tests that need a row it cannot read.
     #[cfg(test)]
     pub(crate) fn execute_for_tests(&self, sql: &str) {
